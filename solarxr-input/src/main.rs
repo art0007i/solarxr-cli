@@ -295,7 +295,7 @@ async fn exec() -> Result<ExitCode> {
         if let Some(socket_path) = args.socket_path {
             SolarXRClient::from_socket_path(socket_path).await
         } else {
-            SolarXRClient::from_default_socket_paths().await
+            SolarXRClient::from_default_socket_addresses().await
         }
     };
 
