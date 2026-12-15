@@ -2,8 +2,6 @@ use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::env;
 use std::io;
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::net::SocketAddr as StdSocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -23,7 +21,7 @@ use solarxr_protocol::rpc::{
 use solarxr_protocol::{MessageBundle, MessageBundleArgs, flatbuffers};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf, SocketAddr};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::select;
 use tokio::sync::{Mutex, MutexGuard, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -210,19 +208,18 @@ pub enum SolarXRError {
 }
 
 impl<const BUF_SIZE: usize> SolarXRClient<BUF_SIZE> {
-    async fn from_socket_addresses(socket_addresses: &[SocketAddr]) -> Result<Self, SolarXRError> {
-        if socket_addresses.is_empty() {
+    async fn from_socket_paths<P: AsRef<Path>>(socket_paths: &[P]) -> Result<Self, SolarXRError> {
+        if socket_paths.is_empty() {
             return Err(SolarXRError::SocketFileNotFound);
         }
 
-        let mut socket_address = socket_addresses.iter();
+        let mut socket_paths = socket_paths.iter();
         let mut last_err = Option::<SolarXRError>::None;
         let stream = 'f: loop {
-            let Some(socket_address) = socket_address.next() else {
+            let Some(socket_path) = socket_paths.next() else {
                 break 'f Err(last_err.unwrap());
             };
-            trace!("Trying to use address '{:?}'", socket_address);
-            match UnixStream::connect_addr(socket_address).await {
+            match UnixStream::connect(socket_path).await {
                 Ok(stream) => break 'f Ok(stream),
                 Err(err) => {
                     if err.kind() == io::ErrorKind::NotFound {
@@ -236,51 +233,41 @@ impl<const BUF_SIZE: usize> SolarXRClient<BUF_SIZE> {
         Self::from_stream(stream).await
     }
 
-    pub async fn from_default_socket_addresses() -> Result<Self, SolarXRError> {
-        const SOCKET_NAME: &str = "SlimeVRRpc";
+    pub async fn from_default_socket_paths() -> Result<Self, SolarXRError> {
+        const SOCKET_FILE: &str = "SlimeVRRpc";
         const SLIMEVR_DATA_NAME: &str = "dev.slimevr.SlimeVR";
-        let mut socket_addresses = Vec::<SocketAddr>::new();
-
-        if let Ok(addr) = StdSocketAddr::from_abstract_name(SOCKET_NAME) {
-            socket_addresses.push(addr.into());
-        }
-
-        let mut try_add_addr = |path: PathBuf| {
-            if let Ok(addr) = StdSocketAddr::from_pathname(path) {
-                socket_addresses.push(addr.into())
-            }
-        };
+        let mut socket_paths = Vec::<PathBuf>::new();
 
         if let Ok(slimevr_socket_dir) = env::var("SLIMEVR_SOCKET_DIR") {
             let slimevr_socket_dir = PathBuf::from(slimevr_socket_dir);
-            try_add_addr(slimevr_socket_dir.join(SOCKET_NAME));
+            socket_paths.push(slimevr_socket_dir.join(SOCKET_FILE));
         }
 
         if let Ok(xdg_data_home) = env::var("XDG_DATA_HOME") {
             let xdg_data_home = PathBuf::from(xdg_data_home);
-            try_add_addr(xdg_data_home.join(SLIMEVR_DATA_NAME).join(SOCKET_NAME));
+            socket_paths.push(xdg_data_home.join(SLIMEVR_DATA_NAME).join(SOCKET_FILE));
         } else if let Some(home) = env::home_dir() {
             let xdg_data_home = PathBuf::from(home).join(".local").join("share");
-            try_add_addr(xdg_data_home.join(SLIMEVR_DATA_NAME).join(SOCKET_NAME));
+            socket_paths.push(xdg_data_home.join(SLIMEVR_DATA_NAME).join(SOCKET_FILE));
         }
 
         if let Ok(xdg_runtime_dir) = env::var("XDG_RUNTIME_DIR") {
             let xdg_runtime_dir = PathBuf::from(xdg_runtime_dir);
-            try_add_addr(xdg_runtime_dir.join(SOCKET_NAME));
-            try_add_addr(
+            socket_paths.push(xdg_runtime_dir.join(SOCKET_FILE));
+            socket_paths.push(
                 xdg_runtime_dir
                     .join(".flatpak")
                     .join(SLIMEVR_DATA_NAME)
                     .join("xdg-run")
-                    .join(SOCKET_NAME),
+                    .join(SOCKET_FILE),
             );
         }
 
-        Self::from_socket_addresses(&socket_addresses).await
+        Self::from_socket_paths(&socket_paths).await
     }
 
     pub async fn from_socket_path<P: AsRef<Path>>(socket_path: P) -> Result<Self, SolarXRError> {
-        Self::from_socket_addresses(&[StdSocketAddr::from_pathname(socket_path)?.into()]).await
+        Self::from_socket_paths(&[socket_path]).await
     }
 
     pub async fn from_stream(stream: UnixStream) -> Result<Self, SolarXRError> {
