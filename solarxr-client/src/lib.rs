@@ -1,4 +1,3 @@
-use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::env;
 use std::io;
@@ -23,7 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::select;
-use tokio::sync::{Mutex, MutexGuard, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, instrument, trace, warn};
 
@@ -86,16 +85,15 @@ fn create_rpc_msg<'bldr: 'b, 'b>(
     fbb.finished_data()
 }
 
-pub struct SolarXRClient<const BUF_SIZE: usize = 1024> {
-    state: Arc<ClientState<BUF_SIZE>>,
+pub struct SolarXRClient {
+    state: Arc<ClientState>,
     pump_task: Option<(JoinHandle<Result<()>>, oneshot::Sender<()>)>,
 }
 
-struct ClientState<const BUF_SIZE: usize> {
+struct ClientState {
     stream_reader: Mutex<OwnedReadHalf>,
     stream_writer: Mutex<OwnedWriteHalf>,
     transactions_state: Arc<TransactionsState>,
-    buf: Mutex<[u8; BUF_SIZE]>,
 }
 
 struct TransactionsState {
@@ -103,31 +101,32 @@ struct TransactionsState {
     transactions: Mutex<HashMap<u32, mpsc::Sender<owned::RpcMessageHeader>>>,
 }
 
+// https://github.com/SlimeVR/SlimeVR-Server/blob/e72042e44a2e71ca5b5094882b33a0512a08b366/server/desktop/src/main/java/dev/slimevr/desktop/ipc/ipc.kt#L12
+const MAX_FRAME_SIZE: usize = 256 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
-impl<const BUF_SIZE: usize> ClientState<BUF_SIZE> {
+impl ClientState {
     async fn pump(&self) -> Result<()> {
         let mut stream = self.stream_reader.lock().await;
-        let buf = self.buf.lock().await;
 
         let mut len = [0u8; 4];
         stream.read_exact(&mut len).await?;
         let len = u32::from_le_bytes(len) as usize;
-        if len < 4 || len > BUF_SIZE {
+        if len < 4 || len - 4 > MAX_FRAME_SIZE {
             return Err(io::Error::new(io::ErrorKind::InvalidData, ""));
         }
-        let len = len - 4;
-        let mut buf = MutexGuard::map(buf, |x| &mut x[..len]);
+
+        let mut buf = vec![0u8; len - 4];
         stream.read_exact(&mut buf).await?;
 
-        let bundle = flatbuffers::root::<MessageBundle>(&buf).map_err(|err| {
+        // Move the buffer into the Arc so it can be shared with pending transactions
+        let shared_buf = Arc::new(buf);
+        let bundle = flatbuffers::root::<MessageBundle>(shared_buf.as_slice()).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid flatbuffer data: {}", err),
             )
         })?;
-        // Clone the buffer and share it with Arc so it can be used by all pending transactions
-        let shared_buf = LazyCell::new(|| Arc::new(buf.to_vec()));
         if let Some(rpc_msgs) = bundle.rpc_msgs() {
             for msg in rpc_msgs {
                 trace!(
@@ -187,7 +186,7 @@ impl Drop for Transaction {
 }
 
 // FIXME: use AsyncDrop
-impl<const BUF_SIZE: usize> Drop for SolarXRClient<BUF_SIZE> {
+impl Drop for SolarXRClient {
     fn drop(&mut self) {
         if let Some((pump_task, shutdown_tx)) = self.pump_task.take() {
             let _ = shutdown_tx.send(());
@@ -207,7 +206,7 @@ pub enum SolarXRError {
     Io(#[from] io::Error),
 }
 
-impl<const BUF_SIZE: usize> SolarXRClient<BUF_SIZE> {
+impl SolarXRClient {
     async fn from_socket_paths<P: AsRef<Path>>(socket_paths: &[P]) -> Result<Self, SolarXRError> {
         if socket_paths.is_empty() {
             return Err(SolarXRError::SocketFileNotFound);
@@ -280,7 +279,6 @@ impl<const BUF_SIZE: usize> SolarXRClient<BUF_SIZE> {
                 transaction_id_counter: AtomicU32::new(0),
                 transactions: Mutex::new(HashMap::new()),
             }),
-            buf: Mutex::new([0u8; BUF_SIZE]),
         });
 
         let pump_task = tokio::spawn({
